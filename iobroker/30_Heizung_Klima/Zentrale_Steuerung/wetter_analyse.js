@@ -1,6 +1,6 @@
 /**
  * @fileoverview Wetterdaten-Analyse-Skript für proaktive Heizungssteuerung
- * @version 5.2 (Micro-Optimized)
+ * @version 5.5 (WeeWX MQTT)
  * @author Sanweb
  * @license MIT
  *
@@ -31,7 +31,10 @@
 
         // --- B. STEUERUNG ---
         steuerung: {
-            updateIntervall: '*/15 * * * *', // Cron-Job Intervall
+            analyseMinuten: 15,               // Regelbetrieb zusätzlich zur minütlichen Prüfung
+            maxAlterMs: 5 * 60 * 1000,        // Zeit der Messung laut WeeWX
+            maxSensorAlterMs: 2 * 3600000,    // MQTT meldet nur Wertänderungen
+            uhrToleranzMs: 60000,
             startVerzoegerungMs: 5000,       // Verzögerung beim ersten Start
         },
 
@@ -76,9 +79,12 @@
 
         // --- G. INPUT-IDs: WETTERSTATION ---
         weatherIds: {
-            solarradiation: '0_userdata.0.Wetter.solarradiation',
-            windspeed: '0_userdata.0.Wetter.windspeed',
-            winddir: '0_userdata.0.Wetter.winddir',
+            solarradiation: 'mqtt.0.weather.radiation',
+            windspeed: 'mqtt.0.weather.windSpeed',
+            winddir: 'mqtt.0.weather.windDir',
+            zeit: 'mqtt.0.weather.dateTime',
+            einheit: 'mqtt.0.weather.usUnits',
+            verbunden: 'mqtt.0.info.connection',
         },
 
         // --- H. OUTPUT-IDs: ZIEL-DATENPUNKTE ---
@@ -108,30 +114,20 @@
             }
         }
 
-        async aktualisierenUndSpeichern(neuerWert) {
-            let geaendert = false;
-            
-            // Prüfen, ob eine Änderung außerhalb der Hysterese vorliegt
-            if (this.letzterWert === null || Math.abs(neuerWert - this.letzterWert) > this.minAenderung) {
-                this.letzterWert = neuerWert;
-                geaendert = true;
-                
-                // Nur bei echter Änderung den State beschreiben (I/O Optimierung)
-                if (this.stateId) {
-                    await setStateAsync(this.stateId, parseFloat(neuerWert.toFixed(3)), true);
-                }
+        async aktualisierenUndSpeichern(neuerWert, erzwingen = false) {
+            const gerundet = Number(neuerWert.toFixed(3));
+            const geaendert = this.letzterWert === null ||
+                (gerundet !== this.letzterWert &&
+                (erzwingen || Math.abs(neuerWert - this.letzterWert) > this.minAenderung));
+            if (geaendert) {
+                if (this.stateId) await setStateAsync(this.stateId, gerundet, true);
+                this.letzterWert = gerundet;
             }
-            
-            return { 
-                wert: parseFloat(this.letzterWert.toFixed(3)), 
-                geaendert: geaendert 
-            };
+            return {wert: this.letzterWert, geaendert};
         }
     }
 
-    // -------------------------------------------------------------------------------------
-    // 3. HAUPTKLASSE: WETTER ANALYSE
-    // -------------------------------------------------------------------------------------
+    // 3. Wetteranalyse
     class WetterAnalyse {
         constructor(config) {
             this.config = config;
@@ -207,7 +203,7 @@
         }
 
         async init() {
-            this.debugLog('Initialisiere Wetter-Analyse V5.4...');
+            this.debugLog('Initialisiere Wetter-Analyse V5.5 (WeeWX)...');
             
             await this.loadSystemLocation();
             this.validateConfig();
@@ -215,15 +211,12 @@
             await this.createStates();
             await this.initHysterese();
 
-            // Initiale Glättungswerte aus States laden
-            for (const r of this.richtungen) {
-                if (this.hystereseWind[r].letzterWert !== null) this.faktoren.wind[r] = this.hystereseWind[r].letzterWert;
-                if (this.hystereseSolar[r].letzterWert !== null) this.faktoren.solar[r] = this.hystereseSolar[r].letzterWert;
-            }
+            // Bei Start und Wiederkehr direkt aus Messwerten initialisieren.
+            // Keine Faktoren der vorherigen Datenquelle übernehmen.
+            this.letzteStoerung = null;
+            this.laeuft = false;
+            schedule('* * * * *', () => this.run(new Date().getMinutes() % this.config.steuerung.analyseMinuten === 0));
 
-            // Schedule einrichten
-            schedule(this.config.steuerung.updateIntervall, () => this.run());
-            
             // Erster Start
             setTimeout(() => this.run(), this.config.steuerung.startVerzoegerungMs);
         }
@@ -271,21 +264,42 @@
 
         // --- Datenbeschaffung ---
         async getCurrentData() {
-            const data = { solarradiation: null, windspeed: null, winddir: null };
-            
-            for (const key in this.config.weatherIds) {
-                try {
-                    const state = await getStateAsync(this.config.weatherIds[key]);
-                    if (state && state.val !== null && state.val !== undefined && !isNaN(parseFloat(state.val))) {
-                        data[key] = parseFloat(state.val);
-                    } else {
-                        log(`[Wetter-Analyse] Warnung: Ungültiger oder fehlender Wert für ${key}`, 'warn');
-                    }
-                } catch (error) {
-                    log(`[Wetter-Analyse] Fehler beim Lesen von ${key}: ${error.message}`, 'error');
-                }
+            const ids = this.config.weatherIds;
+            const states = {};
+            await Promise.all(Object.keys(ids).map(async k => {
+                try { states[k] = await getStateAsync(ids[k]); }
+                catch (_) { states[k] = null; }
+            }));
+            const now = Date.now();
+            const cfg = this.config.steuerung;
+            const ok = s => s && s.ack === true && !s.q && s.val !== null && s.val !== undefined;
+            const inTime = (ts, limit) => Number.isFinite(ts) &&
+                now - ts <= limit && ts - now <= cfg.uhrToleranzMs;
+            const ausfall = fehler => ({fehler, solarradiation: null, windspeed: null, winddir: null});
+            if (!ok(states.verbunden) || states.verbunden.val !== true) return ausfall('MQTT getrennt');
+            if (!ok(states.zeit) || !inTime(Date.parse(states.zeit.val), cfg.maxAlterMs) ||
+                !inTime(states.zeit.ts, cfg.maxAlterMs)) return ausfall('WeeWX-Zeitstempel fehlt oder ist veraltet');
+            if (!ok(states.einheit) || states.einheit.val !== 'METRICWX') return ausfall('WeeWX-Einheit nicht METRICWX');
+            // Konstante Nullwerte (z. B. nachts) bleiben neutral, auch bei altem Änderungszeitpunkt.
+            function messwert(s, max, nullwertNeutral) {
+                if (!ok(s) || !['number', 'string'].includes(typeof s.val) || String(s.val).trim() === '') return null;
+                const n = Number(s.val);
+                if (!Number.isFinite(n) || n < 0 || n > max) return null;
+                if (!inTime(s.ts, cfg.maxSensorAlterMs) && !(nullwertNeutral && n === 0)) return null;
+                return n;
             }
-            return data;
+            const fehler = [];
+            const solar = messwert(states.solarradiation, 2000, true);
+            const ms = messwert(states.windspeed, 100, true);
+            const richtung = messwert(states.winddir, 360, false);
+            let wind = ms === null ? null : ms * 3.6;
+            if (solar === null || !this.suncalcAvailable) fehler.push('Solar');
+            if (wind === null || (wind >= this.config.schwellwerte.minWindgeschwindigkeit && richtung === null)) {
+                wind = null;
+                fehler.push('Wind');
+            }
+            return {solarradiation: this.suncalcAvailable ? solar : null, windspeed: wind,
+                winddir: richtung, fehler: fehler.join(' und ')};
         }
 
         // --- Logik & Berechnungen ---
@@ -429,62 +443,47 @@
         }
 
         // --- Hauptablauf ---
-        async run() {
+        async run(regulaer = true) {
+            if (this.laeuft) return;
+            this.laeuft = true;
             try {
-                this.debugLog(`Starte Analyse-Zyklus...`);
-
-                const currentData = await this.getCurrentData();
-                
-                if (currentData.windspeed === null && currentData.solarradiation === null) {
-                    log('[Wetter-Analyse] Keine gültigen Wetterdaten verfügbar. Zyklus übersprungen.', 'warn');
-                    return;
-                }
-
-                const result = this.analyseCurrentData(currentData);
-
-                // Zustand schreiben (einzeln, da anderer Datentyp)
-                await setStateAsync(this.config.outputIds.aktuellerZustand, result.aktuellerZustand, true);
-                
-                // --- Parallele Batch-Updates (I/O Optimierung) ---
-                const solarPromises = this.richtungen.map(r => 
-                    this.hystereseSolar[r].aktualisierenUndSpeichern(result.heizunterstuetzungSolar[r])
-                );
-                const windPromises = this.richtungen.map(r => 
-                    this.hystereseWind[r].aktualisierenUndSpeichern(result.waermeverlustWind[r])
-                );
-
-                const solarUpdates = await Promise.all(solarPromises);
-                const windUpdates = await Promise.all(windPromises);
-
-                // --- Logging ---
-                const solarLogParts = [];
-                const windLogParts = [];
-
-                for (let i = 0; i < this.richtungen.length; i++) {
-                    const r = this.richtungen[i];
-                    if (solarUpdates[i].wert > 0.01) {
-                        solarLogParts.push(`Solar(${r}):${solarUpdates[i].wert}${solarUpdates[i].geaendert ? '*' : ''}`);
-                    }
-                    if (windUpdates[i].wert > 1.01) {
-                        windLogParts.push(`Wind(${r}):${windUpdates[i].wert}${windUpdates[i].geaendert ? '*' : ''}`);
+                const data = await this.getCurrentData();
+                const wechsel = data.fehler !== this.letzteStoerung;
+                if (!wechsel && !regulaer) return;
+                const result = this.analyseCurrentData(data);
+                const solarOK = data.solarradiation !== null;
+                const windOK = data.windspeed !== null;
+                for (const r of this.richtungen) {
+                    for (const [art, valid, neutral, roh, speicher] of [
+                        ['solar', solarOK, 0, this.tempObjekte.solarRoh, this.hystereseSolar],
+                        ['wind', windOK, 1, this.tempObjekte.windRoh, this.hystereseWind]
+                    ]) {
+                        // Bei Störung auch den Glättungsspeicher zurücksetzen.
+                        // Kleine Restkorrekturen trotz Hysterese bis zum Neutralwert abbauen.
+                        const f = this.faktoren[art];
+                        if (!valid) f[r] = neutral;
+                        else if (wechsel) f[r] = roh[r];
+                        else if (roh[r] === neutral && Math.abs(f[r] - neutral) <= speicher[r].minAenderung) f[r] = neutral;
+                        await speicher[r].aktualisierenUndSpeichern(f[r], wechsel || f[r] === neutral);
                     }
                 }
-
-                let logMessage = `Abgeschlossen. Zustand: "${result.aktuellerZustand}".`;
-                if (solarLogParts.length > 0) logMessage += ` ${solarLogParts.join(' ')}`;
-                if (windLogParts.length > 0) logMessage += ` ${windLogParts.join(' ')}`;
-                
-                this.debugLog(logMessage);
-                
+                const status = data.fehler
+                    ? 'Wetterdaten gestört: ' + data.fehler + ' | neutral: ' + [!solarOK && 'Solar', !windOK && 'Wind'].filter(Boolean).join(', ')
+                    : result.aktuellerZustand;
+                await setStateAsync(this.config.outputIds.aktuellerZustand, status, true);
+                if (wechsel && data.fehler) log('[Wetter-Analyse] ' + status, 'warn');
+                else if (wechsel && this.letzteStoerung) log('[Wetter-Analyse] WeeWX wieder aktuell', 'info');
+                this.letzteStoerung = data.fehler;
+                this.debugLog('WeeWX: ' + status + ' | W/m²=' + data.solarradiation +
+                    ' | km/h=' + (windOK ? data.windspeed.toFixed(2) : '–') + ' | Grad=' + data.winddir);
             } catch (error) {
-                log(`[Wetter-Analyse] KRITISCHER FEHLER: ${error.message}`, 'error');
-                if (error.stack) log(error.stack, 'error');
+                this.letzteStoerung = null; // beim nächsten Minutentakt erneut prüfen und schreiben
+                log('[Wetter-Analyse] Fehler: ' + error.message, 'error');
                 await setStateAsync(this.config.outputIds.aktuellerZustand, 'Fehler bei der Analyse', true);
-            }
+            } finally { this.laeuft = false; }
         }
     }
 
-    // -------------------------------------------------------------------------------------
     // 4. SKRIPT-START
     // -------------------------------------------------------------------------------------
     const wetterAnalyse = new WetterAnalyse(CONFIG);
