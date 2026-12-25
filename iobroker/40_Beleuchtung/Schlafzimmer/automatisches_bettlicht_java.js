@@ -33,12 +33,12 @@
   const DP = {
     links: {
       ledCmd:   'zigbee2mqtt.0.0xa4c13852a863096b.state',     // Native LED State (Links)
-      motion:   'zigbee2mqtt.0.0xa4c1387d7ee56494.presence',  // Zigbee Bewegungsmelder
+      motion:   'hm-rpc.0.000925A98D300D.1.MOTION',           // Homematic Bewegungsmelder
       matte:    'hm-rpc.0.001E1D899E94B0.1.STATE'             // Homematic Kontaktmatte
     },
     rechts: {
       ledCmd:   'zigbee2mqtt.0.0xa4c138da7c22e582.state',     // Native LED State (Rechts)
-      motion:   'zigbee2mqtt.0.0xa4c138f5aeea45b6.presence',  // Zigbee Bewegungsmelder
+      motion:   'hm-rpc.0.000925A98D2D5A.1.MOTION',           // Homematic Bewegungsmelder
       matte:    'hm-rpc.0.001E1D899E922D.1.STATE'             // Homematic Kontaktmatte
     },
     nacht:    '0_userdata.0.System.Astro.TagNacht'            // Globale Astro-Variable (Tag/Nacht)
